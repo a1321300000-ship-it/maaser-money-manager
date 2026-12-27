@@ -1,0 +1,106 @@
+name: Build Windows EXE and publish download site
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: finance-maaser-release
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Restore application source bundle
+        shell: pwsh
+        run: |
+          $parts = @(Get-ChildItem -Path "project-source.part*.b64" -File | Sort-Object Name)
+          if ($parts.Count -ne 4) { throw "Expected four source bundle segments; found $($parts.Count)." }
+          $encoded = [string]::Join('', @($parts | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }))
+          $bytes = [Convert]::FromBase64String($encoded)
+          [System.IO.File]::WriteAllBytes("project-source.zip", $bytes)
+          Expand-Archive -Path "project-source.zip" -DestinationPath "restored-source" -Force
+          $root = Join-Path $PWD "restored-source/finance_maaser_windows_site"
+          if (-not (Test-Path (Join-Path $root "package.json"))) { throw "Source bundle is invalid: package.json is missing." }
+          Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -notin @(".github", "README.md") } | Copy-Item -Destination "." -Recurse -Force
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build Windows installer
+        run: npm run dist:win
+
+      - name: Verify EXE exists
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path dist -Filter "FinanceMaaser-Setup-*.exe" -File | Select-Object -First 1
+          if (-not $exe) { throw "No Windows installer was produced." }
+          Write-Host "Verified EXE: $($exe.FullName) ($($exe.Length) bytes)"
+
+      - name: Publish or update the fixed GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest Windows build
+          body: "Latest automatically built Windows installer for ניהול כספים ומעשרות."
+          files: dist/FinanceMaaser-Setup-*.exe
+          overwrite_files: true
+          make_latest: true
+          fail_on_unmatched_files: true
+
+      - name: Verify installer is present in Release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $expected = "FinanceMaaser-Setup-$(node -p "require('./package.json').version").exe"
+          $assets = @(gh release view latest --json assets --jq ".assets[].name")
+          if ($LASTEXITCODE -ne 0 -or $assets -notcontains $expected) {
+            throw "Release asset verification failed. Expected: $expected. Found: $($assets -join ', ')"
+          }
+          Write-Host "Verified Release asset: $expected"
+
+      - name: Prepare public download website
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path website-dist | Out-Null
+          Copy-Item website/index.html website-dist/index.html
+          $version = node -p "require('./package.json').version"
+          $html = Get-Content website-dist/index.html -Raw
+          $html = $html.Replace("__GITHUB_REPOSITORY__", "${{ github.repository }}")
+          $html = $html.Replace("FinanceMaaser-Setup-1.0.0.exe", "FinanceMaaser-Setup-$version.exe")
+          Set-Content website-dist/index.html $html -Encoding utf8
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload website
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website-dist
+
+  deploy-site:
+    needs: build-windows
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy download website
+        id: deployment
+        uses: actions/deploy-pages@v4
